@@ -27,6 +27,7 @@ from types import MappingProxyType
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -45,6 +46,7 @@ from .const import (
     LIVE_FIRST_GRACE,
     LIVE_IDLE_TIMEOUT,
     LIVE_MAX_WAIT,
+    SETTLE_DELAY,
     STORAGE_VERSION,
     SUBENTRY_TYPE_USER,
     UNIT_OPTION_KG,
@@ -255,10 +257,15 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         self._last_live: float | None = None
         self._cancel_bluetooth: Callable[[], None] | None = None
         self._manual_poll = False
+        self._cancel_delayed: Callable[[], None] | None = None
+        # Set when someone steps on mid-session while weigh-ins are shared.
+        self._yielded = False
+        self._client: WyzeScaleClient | None = None
         # User-management reconciliation state (persisted).
         self._tombstones: set[str] = set()  # user_ids deleted in HA
         self._pushed: dict[str, list[int]] = {}  # user_id -> scale_fields
         self._known_subentries: set[str] = set()  # last-seen subentry user_ids
+        self._known_collected: set[str] = set()  # of those, collected by HA
         # Per-session scratch (reset each sync).
         self._deleted_this_session: set[str] = set()
         self._pending_imports: list[UserProfile] = []
@@ -277,6 +284,22 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             result[profile.user_id] = (subentry_id, profile)
         return result
 
+    def _collects(self, user_id: str) -> bool:
+        """Whether this person's weigh-ins belong in HA."""
+        entry = self._subentry_profiles().get(user_id)
+        return entry is not None and entry[1].collect
+
+    @property
+    def _sharing(self) -> bool:
+        """Whether any known person's weigh-ins must be left on the scale.
+
+        With nobody known yet, assume so: the first sync then only imports.
+        """
+        profiles = self._subentry_profiles()
+        return not profiles or any(
+            not profile.collect for _sid, profile in profiles.values()
+        )
+
     # ------------------------------------------------------------------
     # Setup / teardown
     # ------------------------------------------------------------------
@@ -294,6 +317,7 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
                 for uid, fields in stored.get("pushed_profiles", {}).items()
             }
             self._known_subentries = set(stored.get("known_subentries", []))
+            self._known_collected = set(stored.get("known_collected", []))
         self.async_set_updated_data(self._scale_data)
 
         # Detect users deleted in HA while we were unloaded: they were known
@@ -302,11 +326,14 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         current = set(self._subentry_profiles())
         deleted = self._known_subentries - current
         if deleted:
-            self._tombstones |= deleted
+            # People left to the Wyze app are only forgotten here, never
+            # deleted from the scale.
+            self._tombstones |= deleted & self._known_collected
             for uid in deleted:
                 self._pushed.pop(uid, None)
                 self._scale_data.users.pop(uid, None)
         self._known_subentries = current
+        self._known_collected = {uid for uid in current if self._collects(uid)}
         await self._async_save()
 
         self._cancel_bluetooth = bluetooth.async_register_callback(
@@ -325,6 +352,8 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         if self._tombstones:
             return True
         for user_id, (_sid, profile) in self._subentry_profiles().items():
+            if not profile.collect and user_id in self._pushed:
+                continue  # the Wyze app owns this profile
             if not fields_match(self._pushed.get(user_id, []), profile.scale_fields()):
                 return True
         return False
@@ -339,6 +368,7 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             "tombstones": sorted(self._tombstones),
             "pushed_profiles": self._pushed,
             "known_subentries": sorted(self._known_subentries),
+            "known_collected": sorted(self._known_collected),
         }
 
     async def _async_save(self) -> None:
@@ -348,6 +378,7 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         if self._cancel_bluetooth is not None:
             self._cancel_bluetooth()
             self._cancel_bluetooth = None
+        self._cancel_delayed_sync()
         await super().async_shutdown()
 
     # ------------------------------------------------------------------
@@ -387,7 +418,29 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             service_info.address,
             service_info.rssi,
         )
+        if self._sharing:
+            # Connecting now would intercept the weigh-in that woke the scale.
+            self._schedule_delayed_sync()
+            return
         self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _schedule_delayed_sync(self) -> None:
+        """Sync once the current weigh-in has been stored on the scale."""
+        self._cancel_delayed_sync()
+
+        @callback
+        def _run(_now: datetime) -> None:
+            self._cancel_delayed = None
+            self.hass.async_create_task(self.async_request_refresh())
+
+        self._cancel_delayed = async_call_later(self.hass, SETTLE_DELAY, _run)
+
+    @callback
+    def _cancel_delayed_sync(self) -> None:
+        if self._cancel_delayed is not None:
+            self._cancel_delayed()
+            self._cancel_delayed = None
 
     async def async_poll_now(self) -> None:
         """User-requested sync (Poll now button); bypasses the cooldown."""
@@ -427,7 +480,9 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         self._last_live = None
         self._deleted_this_session = set()
         self._pending_imports = []
+        self._yielded = False
         client = WyzeScaleClient(on_live_weight=self._handle_live_weight)
+        self._client = client
         try:
             await client.connect(ble_device)
             await client.sync_time(_utc_to_device_epoch(dt_util.utcnow()))
@@ -451,11 +506,15 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             try:
                 await self._async_reconcile_users(client, users)
             except WyzeScaleError as err:
+                if self._yielded:
+                    raise
                 _LOGGER.warning("User reconciliation aborted: %s", err)
 
             for record in users:
                 # Skip users we just deleted from the scale this session.
                 if record.user_id_hex in self._deleted_this_session:
+                    continue
+                if not self._collects(record.user_id_hex):
                     continue
                 try:
                     # Records are recorded (and queued for disk) via the
@@ -467,6 +526,8 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
                         ),
                     )
                 except WyzeScaleError as err:
+                    if self._yielded:
+                        raise
                     # One user's drain failing shouldn't strand the rest.
                     _LOGGER.warning(
                         "History sync for user %s… failed: %s",
@@ -481,10 +542,14 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
                         record.user_id_hex[:8],
                     )
 
-            await self._async_linger_for_live(client)
+            if not self._sharing:
+                await self._async_linger_for_live(client)
             self._scale_data.last_sync = dt_util.utcnow()
             return self._scale_data
         except Exception as err:
+            if self._yielded:
+                _LOGGER.debug("Someone stepped on; disconnected and will retry")
+                return self._scale_data
             # Anything drained before the failure is already recorded and
             # queued for persistence; only the session status is a failure.
             raise UpdateFailed(
@@ -493,12 +558,15 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
                 translation_placeholders={"error": str(err)},
             ) from err
         finally:
+            self._client = None
             await client.disconnect()
             # Don't clobber a freshly-reloaded coordinator's store: if we're
             # being torn down (e.g. an import or options change triggered a
             # reload), the new coordinator owns the state now.
             if not self._shutdown_requested:
                 await self._async_save()
+                if self._yielded:
+                    self._schedule_delayed_sync()
                 self._apply_pending_imports()
 
     async def _async_linger_for_live(self, client: WyzeScaleClient) -> None:
@@ -554,6 +622,8 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             self._tombstones.discard(user_id)
 
         for profile in plan.to_create:
+            if not profile.collect and profile.user_id in self._pushed:
+                continue  # removed in the Wyze app
             record = _record_from_profile(profile)
             await client.select_user(record)  # create flow: select then store
             await client.update_user(record)
@@ -562,6 +632,8 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             _LOGGER.info("Created scale user %s on the scale", profile.user_id[:8])
 
         for profile in plan.to_update:
+            if not profile.collect:
+                continue  # the Wyze app owns this profile
             record = _record_from_profile(profile)
             await client.update_user(record)
             self._pushed[profile.user_id] = list(profile.scale_fields())
@@ -622,6 +694,14 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             self._scale_data.battery = m.battery
         if m.unit is not None:
             self._scale_data.unit = m.unit
+        if self._sharing:
+            # The frame doesn't say who it is until the weigh-in is final, and
+            # the scale only stores weigh-ins taken with nothing connected. So
+            # get out of the way and collect it from storage afterwards.
+            if m.weight_raw and not self._yielded and self._client is not None:
+                self._yielded = True
+                self.hass.async_create_task(self._client.disconnect())
+            return
         if m.measure_state != MEASURE_STATE_FINAL or not m.weight_raw:
             return
         # The scale repeats the settled frame while the person stands on

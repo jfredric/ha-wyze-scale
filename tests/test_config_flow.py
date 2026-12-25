@@ -272,6 +272,7 @@ async def test_add_user_subentry(
         "weight_kg": 70.0,
         "athlete_mode": False,
         "weight_only": False,
+        "collect": True,
     }
 
 

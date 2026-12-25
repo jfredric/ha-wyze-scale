@@ -74,11 +74,13 @@
             "weight_kg": "Approximate weight",
             "weight_lb": "Approximate weight",
             "athlete_mode": "Athlete mode",
-            "weight_only": "Weight only (skip body composition)"
+            "weight_only": "Weight only (skip body composition)",
+            "collect": "Collect this person's weigh-ins"
           },
           "data_description": {
             "weight_kg": "Roughly the person's weight; used only to match weigh-ins to the right user.",
-            "weight_lb": "Roughly the person's weight; used only to match weigh-ins to the right user."
+            "weight_lb": "Roughly the person's weight; used only to match weigh-ins to the right user.",
+            "collect": "On: weigh-ins are collected into Home Assistant and erased from the scale. Off: they are left on the scale for the Wyze app."
           }
         },
         "reconfigure": {
@@ -94,11 +96,13 @@
             "weight_kg": "Approximate weight",
             "weight_lb": "Approximate weight",
             "athlete_mode": "Athlete mode",
-            "weight_only": "Weight only (skip body composition)"
+            "weight_only": "Weight only (skip body composition)",
+            "collect": "Collect this person's weigh-ins"
           },
           "data_description": {
             "weight_kg": "Roughly the person's weight; used only to match weigh-ins to the right user.",
-            "weight_lb": "Roughly the person's weight; used only to match weigh-ins to the right user."
+            "weight_lb": "Roughly the person's weight; used only to match weigh-ins to the right user.",
+            "collect": "On: weigh-ins are collected into Home Assistant and erased from the scale. Off: they are left on the scale for the Wyze app."
           }
         }
       }

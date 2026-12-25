@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -9,9 +11,11 @@ import pytest
 from bleak.backends.device import BLEDevice
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
+    async_fire_time_changed,
 )
 
 from custom_components.wyze_scale.const import (
@@ -19,6 +23,7 @@ from custom_components.wyze_scale.const import (
     CONF_DISPLAY_UNIT,
     DOMAIN,
     EVENT_MEASUREMENT,
+    SETTLE_DELAY,
     SUBENTRY_TYPE_USER,
     UNIT_OPTION_KG,
 )
@@ -32,7 +37,7 @@ from custom_components.wyze_scale.wyze_ble.protocol import (
     UNIT_KG,
 )
 
-from conftest import SCALE_ADDRESS, SCALE_UNIQUE_ID
+from conftest import SCALE_ADDRESS, SCALE_UNIQUE_ID, make_service_info
 
 USER_ID = "aa" * 16
 OTHER_USER_ID = "bb" * 16
@@ -145,6 +150,7 @@ class FakeClient:
 
     async def drain_history(self, record: UserRecord, on_record) -> list[Measurement]:
         uid = record.user_id_hex
+        self.calls.append(("drain", uid))
         if uid in FakeClient.fail_drain_for:
             raise WyzeScaleError("drain failed")
         records = FakeClient.history.get(uid, [])
@@ -212,6 +218,10 @@ async def test_sync_session_drains_history_and_imports_user(
     fake_client.history = {USER_ID: [make_measurement()]}
     events = async_capture_events(hass, EVENT_MEASUREMENT)
 
+    # The first sync imports; collecting starts once the person is opted in.
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    await _set_collect(hass, loaded_entry, USER_ID, True)
     await loaded_entry.runtime_data.async_poll_now()
     await hass.async_block_till_done()
 
@@ -336,6 +346,7 @@ async def test_user_deleted_from_scale_after_subentry_removed(
     await loaded_entry.runtime_data.async_poll_now()
     await hass.async_block_till_done()
 
+    await _set_collect(hass, loaded_entry, USER_ID, True)
     subentry = next(iter(loaded_entry.subentries.values()))
     assert subentry.data["user_id"] == USER_ID
     fake_client.instances.clear()
@@ -360,6 +371,10 @@ async def test_drain_failure_for_one_user_does_not_strand_others(
         USER_ID: [make_measurement()],
         OTHER_USER_ID: [make_measurement(user_id=OTHER_USER_ID, weight_raw=8000)],
     }
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    await _set_collect(hass, loaded_entry, USER_ID, True)
+    await _set_collect(hass, loaded_entry, OTHER_USER_ID, True)
     fake_client.fail_drain_for = {USER_ID}
     events = async_capture_events(hass, EVENT_MEASUREMENT)
 
@@ -374,9 +389,13 @@ async def test_drain_failure_for_one_user_does_not_strand_others(
 
 
 async def test_live_weight_recording_and_dedup(
-    hass: HomeAssistant, loaded_entry: MockConfigEntry
+    hass: HomeAssistant, fake_client, loaded_entry: MockConfigEntry
 ) -> None:
     """Final live frames are recorded once; noise is ignored."""
+    fake_client.users = [make_user_record()]
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    await _set_collect(hass, loaded_entry, USER_ID, True)
     coordinator = loaded_entry.runtime_data
     events = async_capture_events(hass, EVENT_MEASUREMENT)
 
@@ -402,3 +421,105 @@ async def test_live_weight_recording_and_dedup(
     assert user.last is not None
     assert user.last.source == "live"
     assert user.last.weight_kg == 70.0
+
+
+async def _set_collect(hass, entry, user_id: str, collect: bool) -> None:
+    """Flip a person's collect switch (reloads the entry)."""
+    subentry = next(s for s in entry.subentries.values() if s.data["user_id"] == user_id)
+    hass.config_entries.async_update_subentry(
+        entry, subentry, data={**subentry.data, "collect": collect}
+    )
+    await hass.async_block_till_done()
+
+
+async def _two_people(hass, fake_client, entry) -> None:
+    """Import two people; HA collects only USER_ID."""
+    fake_client.users = [make_user_record(), make_user_record(user_id=OTHER_USER_ID)]
+    await entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    await _set_collect(hass, entry, USER_ID, True)
+    fake_client.instances.clear()
+
+
+async def test_first_sync_collects_nobody(hass, fake_client, loaded_entry) -> None:
+    fake_client.users = [make_user_record()]
+    fake_client.history = {USER_ID: [make_measurement()]}
+    events = async_capture_events(hass, EVENT_MEASUREMENT)
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    assert not events
+    assert len(loaded_entry.subentries) == 1
+
+
+async def test_only_collected_person_is_drained(hass, fake_client, loaded_entry) -> None:
+    await _two_people(hass, fake_client, loaded_entry)
+    fake_client.history = {
+        USER_ID: [make_measurement()],
+        OTHER_USER_ID: [make_measurement(user_id=OTHER_USER_ID)],
+    }
+    # The Wyze app changed the other person's profile; HA must not revert it.
+    fake_client.users = [
+        make_user_record(), make_user_record(user_id=OTHER_USER_ID, weight_raw=9000)
+    ]
+    events = async_capture_events(hass, EVENT_MEASUREMENT)
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    assert [e.data["user_id"] for e in events] == [USER_ID]
+    calls = fake_client.all_calls()
+    assert ("drain", OTHER_USER_ID) not in calls
+    assert not [c for c in calls if c[0] in ("select_user", "update_user", "delete_user")]
+
+
+async def test_forgetting_uncollected_person_keeps_them_on_scale(
+    hass, fake_client, loaded_entry
+) -> None:
+    await _two_people(hass, fake_client, loaded_entry)
+    other = next(
+        s for s in loaded_entry.subentries.values() if s.data["user_id"] == OTHER_USER_ID
+    )
+    hass.config_entries.async_remove_subentry(loaded_entry, other.subentry_id)
+    await hass.async_block_till_done()
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    assert not [c for c in fake_client.all_calls() if c[0] == "delete_user"]
+
+
+async def test_wake_waits_before_connecting_when_sharing(
+    hass, fake_client, loaded_entry
+) -> None:
+    await _two_people(hass, fake_client, loaded_entry)
+    coordinator = loaded_entry.runtime_data
+    coordinator._last_sync_attempt = 0.0
+    coordinator._async_handle_advertisement(make_service_info(), None)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SETTLE_DELAY - 5))
+    await hass.async_block_till_done()
+    assert not fake_client.instances
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SETTLE_DELAY + 5))
+    await hass.async_block_till_done()
+    assert fake_client.instances
+
+
+async def test_stepping_on_mid_session_disconnects_and_retries(
+    hass, fake_client, loaded_entry
+) -> None:
+    await _two_people(hass, fake_client, loaded_entry)
+    coordinator = loaded_entry.runtime_data
+    events = async_capture_events(hass, EVENT_MEASUREMENT)
+
+    async def interrupted(self, record, on_record):
+        self.on_live_weight(
+            make_measurement(OTHER_USER_ID, timestamp=None, measure_state=MEASURE_STATE_FINAL)
+        )
+        await asyncio.sleep(0)
+        assert ("disconnect",) in self.calls
+        raise WyzeScaleError("disconnected while draining history")
+
+    with patch.object(FakeClient, "drain_history", interrupted):
+        await coordinator.async_poll_now()
+    assert not events
+    assert coordinator.last_update_success is True
+
+    fake_client.history = {USER_ID: [make_measurement()]}
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SETTLE_DELAY + 5))
+    await hass.async_block_till_done()
+    assert [e.data["user_id"] for e in events] == [USER_ID]

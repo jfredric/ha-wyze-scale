@@ -19,6 +19,9 @@ CONF_HEIGHT_CM = "height_cm"
 CONF_WEIGHT_KG = "weight_kg"
 CONF_ATHLETE_MODE = "athlete_mode"
 CONF_WEIGHT_ONLY = "weight_only"
+# Whether HA collects (and therefore erases from the scale) this person's
+# weigh-ins. Off leaves them on the scale for the Wyze app.
+CONF_COLLECT = "collect"
 # US-customary form fields (converted to the canonical cm/kg on save).
 CONF_HEIGHT_FT = "height_ft"
 CONF_HEIGHT_IN = "height_in"
@@ -52,6 +55,11 @@ UNIT_OPTION_KG = "kg"
 UNIT_OPTION_LB = "lb"
 
 STORAGE_VERSION = 1
+
+# When someone's weigh-ins are being left for the Wyze app, wait this long
+# after the scale wakes before connecting: the scale only stores a weigh-in
+# when nothing is connected to it.
+SETTLE_DELAY = 45.0
 
 # After the last live-weight frame, wait this long before disconnecting in
 # case the person is still on the scale.

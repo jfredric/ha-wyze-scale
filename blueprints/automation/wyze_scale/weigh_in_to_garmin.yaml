@@ -1,0 +1,85 @@
+blueprint:
+  name: Wyze Scale weigh-ins to Garmin Connect
+  description: >-
+    Sends one person's Wyze Scale weigh-ins to their Garmin Connect account.
+    If Garmin rejects one, a notification with the reading stays in Home Assistant.
+  domain: automation
+  homeassistant:
+    min_version: "2026.3.0"
+  input:
+    person_weight:
+      name: Your weight sensor from the scale
+      description: Only this person's weigh-ins are sent.
+      selector:
+        entity:
+          filter:
+            - integration: wyze_scale
+              domain: sensor
+              device_class: weight
+    garmin_weight:
+      name: Your Garmin Connect weight sensor
+      description: The Garmin account that receives them.
+      selector:
+        entity:
+          filter:
+            - integration: garmin_connect
+              domain: sensor
+              device_class: weight
+
+mode: queued
+max: 50
+
+variables:
+  person_weight: !input person_weight
+  garmin_weight: !input garmin_weight
+
+triggers:
+  - trigger: event
+    event_type: wyze_scale_measurement
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ state_attr(person_weight, 'user_id') is not none
+         and trigger.event.data.user_id == state_attr(person_weight, 'user_id') }}
+
+actions:
+  - variables:
+      reading: "{{ trigger.event.data }}"
+      note_id: "wyze_garmin_{{ as_timestamp(trigger.event.data.time) | int }}"
+  # Posted first and removed on success, so a failed upload leaves it behind.
+  - action: persistent_notification.create
+    data:
+      notification_id: "{{ note_id }}"
+      title: Weigh-in not in Garmin yet
+      message: >-
+        {{ reading.weight_kg }} kg ({{ (reading.weight_kg * 2.20462) | round(1) }} lb)
+        from {{ as_local(as_datetime(reading.time)).strftime('%b %-d, %-I:%M %p') }}
+        has not reached Garmin Connect. If this stays here, check the Garmin
+        Connect integration, then add the reading in Garmin by hand.
+  - action: garmin_connect.add_body_composition
+    data: >-
+      {% set r = reading %}
+      {% set fields = {
+        'bmi': (r.bmi, 10, 60),
+        'percent_fat': (r.body_fat_pct, 1, 70),
+        'percent_hydration': (r.water_pct, 1, 80),
+        'bone_mass': (r.bone_mass_kg, 0, 10),
+        'muscle_mass': (r.muscle_mass_kg, 0, 150),
+        'basal_met': (r.bmr, 500, 5000),
+        'metabolic_age': (r.body_age, 10, 100),
+        'visceral_fat_rating': (r.visceral_fat_level, 1, 59)
+      } %}
+      {% set ns = namespace(out={
+        'entity_id': garmin_weight,
+        'weight': r.weight_kg,
+        'timestamp': r.time
+      }) %}
+      {% for key, (value, low, high) in fields.items()
+         if value is not none and low <= value <= high %}
+        {% set ns.out = dict(ns.out, **{key: value}) %}
+      {% endfor %}
+      {{ ns.out }}
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: "{{ note_id }}"

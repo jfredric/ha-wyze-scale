@@ -111,6 +111,19 @@ the first time HA sees them. The approximate weight is only used by the
 scale to match a weigh-in to the closest user, so it just needs to be
 roughly right.
 
+## Sharing a scale with the Wyze app
+
+Each user has a **Collect this person's weigh-ins** switch. On (the default
+for users added in Home Assistant), their weigh-ins are collected and erased
+from the scale. Off (the default for users imported from the scale), Home
+Assistant never reads, erases or edits them, so the Wyze app can still sync
+them. While anyone is off, the integration waits 45 seconds after the scale
+wakes before connecting, and disconnects if someone steps on, because the
+scale only stores weigh-ins taken with nothing connected.
+
+`blueprints/automation/wyze_scale/weigh_in_to_garmin.yaml` sends one person's
+weigh-ins to Garmin Connect.
+
 ## Events
 
 Sensors always show each person's *latest* measurement. In addition, every

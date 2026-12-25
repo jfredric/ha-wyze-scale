@@ -32,6 +32,9 @@ class UserProfile:
     weight_kg: float
     athlete_mode: bool = False
     weight_only: bool = False
+    # HA-only: collect this person's weigh-ins. Defaults to off so that people
+    # imported from the scale keep syncing to the Wyze app until opted in.
+    collect: bool = False
 
     @staticmethod
     def new_user_id() -> str:
@@ -48,6 +51,7 @@ class UserProfile:
             "weight_kg": self.weight_kg,
             "athlete_mode": self.athlete_mode,
             "weight_only": self.weight_only,
+            "collect": self.collect,
         }
 
     @classmethod
@@ -61,6 +65,7 @@ class UserProfile:
             weight_kg=float(data.get("weight_kg", 0.0)),
             athlete_mode=bool(data.get("athlete_mode", False)),
             weight_only=bool(data.get("weight_only", False)),
+            collect=bool(data.get("collect", False)),
         )
 
     def scale_fields(self) -> tuple:

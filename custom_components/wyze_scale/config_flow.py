@@ -35,6 +35,7 @@ from .const import (
     CONF_ADVERTISEMENT_TRIGGER,
     CONF_AGE,
     CONF_ATHLETE_MODE,
+    CONF_COLLECT,
     CONF_DISPLAY_UNIT,
     CONF_FALLBACK_INTERVAL,
     CONF_HEIGHT_CM,
@@ -87,6 +88,7 @@ def _form_defaults(profile: UserProfile | None, us: bool) -> dict[str, Any]:
         CONF_AGE: profile.age,
         CONF_ATHLETE_MODE: profile.athlete_mode,
         CONF_WEIGHT_ONLY: profile.weight_only,
+        CONF_COLLECT: profile.collect,
     }
     if us:
         feet, inches = cm_to_ft_in(profile.height_cm)
@@ -168,6 +170,11 @@ def _user_profile_schema(defaults: dict[str, Any], us: bool) -> vol.Schema:
     schema[
         vol.Required(CONF_WEIGHT_ONLY, default=defaults.get(CONF_WEIGHT_ONLY, False))
     ] = BooleanSelector()
+    # Someone added from HA wants their data here; imported people carry
+    # their stored (off) value in defaults.
+    schema[
+        vol.Required(CONF_COLLECT, default=defaults.get(CONF_COLLECT, True))
+    ] = BooleanSelector()
     return vol.Schema(schema)
 
 
@@ -187,6 +194,7 @@ def _profile_from_input(user_id: str, data: dict[str, Any], us: bool) -> UserPro
         weight_kg=weight_kg,
         athlete_mode=bool(data[CONF_ATHLETE_MODE]),
         weight_only=bool(data[CONF_WEIGHT_ONLY]),
+        collect=bool(data[CONF_COLLECT]),
     )
 
 
