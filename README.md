@@ -119,7 +119,9 @@ from the scale. Off (the default for users imported from the scale), Home
 Assistant never reads, erases or edits them, so the Wyze app can still sync
 them. While anyone is off, the integration waits 45 seconds after the scale
 wakes before connecting, and disconnects if someone steps on, because the
-scale only stores weigh-ins taken with nothing connected.
+scale only stores weigh-ins taken with nothing connected. While the scale
+stays awake it syncs again every couple of minutes, so people weighing in one
+after another are all covered.
 
 `blueprints/automation/wyze_scale/weigh_in_to_garmin.yaml` sends one person's
 weigh-ins to Garmin Connect.

@@ -60,6 +60,13 @@ STORAGE_VERSION = 1
 # after the scale wakes before connecting: the scale only stores a weigh-in
 # when nothing is connected to it.
 SETTLE_DELAY = 45.0
+# How often to look at when the scale was last seen (no connection involved),
+# and how that age maps to awake / asleep. It advertises every ~2 s when awake.
+AWAKE_CHECK_INTERVAL = 15
+AWAKE_SEEN_WITHIN = 30.0
+AWAKE_QUIET_AFTER = 60.0
+# Most repeat syncs during one stretch of the scale staying awake.
+MAX_AWAKE_RESYNCS = 6
 
 # After the last live-weight frame, wait this long before disconnecting in
 # case the person is still on the scale.

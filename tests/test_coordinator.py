@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ from custom_components.wyze_scale.const import (
     CONF_DISPLAY_UNIT,
     DOMAIN,
     EVENT_MEASUREMENT,
+    MAX_AWAKE_RESYNCS,
     SETTLE_DELAY,
     SUBENTRY_TYPE_USER,
     UNIT_OPTION_KG,
@@ -521,5 +524,76 @@ async def test_stepping_on_mid_session_disconnects_and_retries(
 
     fake_client.history = {USER_ID: [make_measurement()]}
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=SETTLE_DELAY + 5))
+    await hass.async_block_till_done()
+    assert [e.data["user_id"] for e in events] == [USER_ID]
+
+
+async def test_awake_check_catches_repeat_weigh_ins(
+    hass, fake_client, loaded_entry
+) -> None:
+    """Weigh-ins minutes apart sync even without an advertisement event."""
+    await _two_people(hass, fake_client, loaded_entry)
+    coordinator = loaded_entry.runtime_data
+    coordinator._cancel_delayed_sync()
+    coordinator._last_session_end = coordinator._last_sync_attempt = 0.0
+    scheduled = []
+    seen = 0.0
+
+    def check(now: float) -> int:
+        with patch(
+            "homeassistant.components.bluetooth.async_last_service_info",
+            return_value=SimpleNamespace(time=seen),
+        ):
+            coordinator._check_awake(now)
+        return len(scheduled)
+
+    with patch.object(
+        coordinator, "_schedule_delayed_sync", lambda: scheduled.append(1)
+    ):
+        seen = 1000.0
+        assert check(1001.0) == 1  # woke up
+        coordinator._last_sync_attempt = coordinator._last_session_end = 1050.0
+        seen = 1060.0
+        assert check(1061.0) == 1  # still awake, but inside the cooldown
+        seen = 1200.0
+        assert check(1201.0) == 2  # still awake: may hold another weigh-in
+        assert check(1300.0) == 2  # gone quiet
+        seen = 1310.0
+        assert check(1311.0) == 3  # used again
+
+        # Never quiet: repeat syncs are capped.
+        for step in range(1, 20):
+            seen = 1311.0 + step * 50
+            check(seen + 1)
+        assert len(scheduled) == 3 + MAX_AWAKE_RESYNCS
+
+
+async def test_awake_check_ignored_when_not_sharing(
+    hass, fake_client, loaded_entry
+) -> None:
+    fake_client.users = [make_user_record()]
+    await loaded_entry.runtime_data.async_poll_now()
+    await hass.async_block_till_done()
+    await _set_collect(hass, loaded_entry, USER_ID, True)
+    coordinator = loaded_entry.runtime_data
+    coordinator._check_awake(10.0)
+    assert coordinator._cancel_delayed is None
+
+
+async def test_awake_timer_leads_to_a_sync(hass, fake_client, loaded_entry) -> None:
+    """End to end: the periodic check notices the scale and a sync follows."""
+    await _two_people(hass, fake_client, loaded_entry)
+    fake_client.history = {USER_ID: [make_measurement()]}
+    events = async_capture_events(hass, EVENT_MEASUREMENT)
+    with patch(
+        "homeassistant.components.bluetooth.async_last_service_info",
+        return_value=SimpleNamespace(time=time.monotonic()),
+    ):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=16))
+        await hass.async_block_till_done()
+    assert loaded_entry.runtime_data._cancel_delayed is not None
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=16 + SETTLE_DELAY + 5)
+    )
     await hass.async_block_till_done()
     assert [e.data["user_id"] for e in events] == [USER_ID]

@@ -27,7 +27,7 @@ from types import MappingProxyType
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -47,6 +47,10 @@ from .const import (
     LIVE_IDLE_TIMEOUT,
     LIVE_MAX_WAIT,
     SETTLE_DELAY,
+    AWAKE_CHECK_INTERVAL,
+    AWAKE_QUIET_AFTER,
+    AWAKE_SEEN_WITHIN,
+    MAX_AWAKE_RESYNCS,
     STORAGE_VERSION,
     SUBENTRY_TYPE_USER,
     UNIT_OPTION_KG,
@@ -258,6 +262,11 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         self._cancel_bluetooth: Callable[[], None] | None = None
         self._manual_poll = False
         self._cancel_delayed: Callable[[], None] | None = None
+        # Awake tracking, see _check_awake.
+        self._cancel_awake_check: Callable[[], None] | None = None
+        self._awake = False
+        self._awake_resyncs = 0
+        self._last_session_end: float = 0.0
         # Set when someone steps on mid-session while weigh-ins are shared.
         self._yielded = False
         self._client: WyzeScaleClient | None = None
@@ -343,6 +352,16 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             bluetooth.BluetoothScanningMode.PASSIVE,
         )
 
+        @callback
+        def _awake_tick(_now: datetime) -> None:
+            self._check_awake(time.monotonic())
+
+        self._cancel_awake_check = async_track_time_interval(
+            self.hass,
+            _awake_tick,
+            timedelta(seconds=AWAKE_CHECK_INTERVAL),
+        )
+
         # If there's pending user-management work (a delete, an added or
         # edited profile not yet on the scale), sync soon to push it.
         if self._has_pending_user_work():
@@ -378,6 +397,9 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         if self._cancel_bluetooth is not None:
             self._cancel_bluetooth()
             self._cancel_bluetooth = None
+        if self._cancel_awake_check is not None:
+            self._cancel_awake_check()
+            self._cancel_awake_check = None
         self._cancel_delayed_sync()
         await super().async_shutdown()
 
@@ -423,6 +445,46 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
             self._schedule_delayed_sync()
             return
         self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _check_awake(self, now: float) -> None:
+        """Catch weigh-ins that produce no advertisement event.
+
+        HA drops repeated identical advertisements and takes minutes to notice
+        that the scale went to sleep, so a second weigh-in soon after the first
+        never reaches _async_handle_advertisement. The last-seen time is still
+        updated, which costs the scale nothing to read: sync when the scale
+        comes back from being quiet, and again every cooldown while it stays
+        awake (capped, in case connecting is what keeps it awake).
+        """
+        if self._sync_lock.locked() or not self._sharing:
+            return
+        options = self.config_entry.options
+        if not options.get(CONF_ADVERTISEMENT_TRIGGER, DEFAULT_ADVERTISEMENT_TRIGGER):
+            return
+        info = bluetooth.async_last_service_info(
+            self.hass, self._address, connectable=True
+        )
+        seen = info.time if info is not None else 0.0
+        # The scale doesn't advertise during a session, so that isn't quiet.
+        if info is None or now - max(seen, self._last_session_end) > AWAKE_QUIET_AFTER:
+            self._awake = False
+            self._awake_resyncs = 0
+            return
+        if now - seen > AWAKE_SEEN_WITHIN or self._cancel_delayed is not None:
+            return
+        cooldown = options.get(CONF_SYNC_COOLDOWN, DEFAULT_SYNC_COOLDOWN)
+        if not self._awake:
+            self._awake = True
+        elif (
+            now - self._last_sync_attempt < cooldown
+            or self._awake_resyncs >= MAX_AWAKE_RESYNCS
+        ):
+            return
+        else:
+            self._awake_resyncs += 1
+        _LOGGER.debug("Scale is awake; syncing after the settle delay")
+        self._schedule_delayed_sync()
 
     @callback
     def _schedule_delayed_sync(self) -> None:
@@ -560,6 +622,7 @@ class WyzeScaleCoordinator(DataUpdateCoordinator[ScaleData]):
         finally:
             self._client = None
             await client.disconnect()
+            self._last_session_end = time.monotonic()
             # Don't clobber a freshly-reloaded coordinator's store: if we're
             # being torn down (e.g. an import or options change triggered a
             # reload), the new coordinator owns the state now.
